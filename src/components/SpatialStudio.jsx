@@ -71,8 +71,11 @@ export default function SpatialStudio() {
     isDrawing: false,
     lastSeenMs: 0,
     lastUiState: 'READY',
-    swipeStartX: null,
-    lastSwipeMs: 0,
+    // Gesture Debounce & Anti-Glitch Timers
+    stableGesture: 'HOVER',
+    candidateGesture: 'HOVER',
+    candidateFrames: 0,
+    lastColorSwitchMs: 0,
     threeLock: false,
     fistStartMs: 0,
     fistCharge: 0,
@@ -172,7 +175,6 @@ export default function SpatialStudio() {
   const startWorkspace = async () => {
     setBootStatus('ENGAGING 120HZ OPTICS...');
     try {
-      // 320x180 low-latency optical feed frees GPU/CPU to push 60-120 FPS rendering
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: 'user',
@@ -200,7 +202,6 @@ export default function SpatialStudio() {
     st.running = true;
     const video = videoRef.current;
 
-    // Cache 2D contexts once outside the render loop for maximum FPS
     const bgCtx = bgCanvasRef.current.getContext('2d', { alpha: false, desynchronized: true });
     const hCtx = holoCanvasRef.current.getContext('2d', { desynchronized: true });
     const dCtx = drawCanvasRef.current.getContext('2d', { willReadFrequently: true });
@@ -224,10 +225,10 @@ export default function SpatialStudio() {
       const dTip = Math.hypot(lm[tip].x - wrist.x, lm[tip].y - wrist.y);
       const dPip = Math.hypot(lm[pip].x - wrist.x, lm[pip].y - wrist.y);
       const dMcp = Math.hypot(lm[mcp].x - wrist.x, lm[mcp].y - wrist.y);
-      return dTip > dPip * 1.06 && dTip > dMcp * 1.12;
+      return dTip > dPip * 1.05 && dTip > dMcp * 1.10;
     };
 
-    const classifyHand = (lm) => {
+    const classifyHandRaw = (lm) => {
       const idx = isExtended(lm, 8, 6, 5);
       const mid = isExtended(lm, 12, 10, 9);
       const rng = isExtended(lm, 16, 14, 13);
@@ -237,11 +238,26 @@ export default function SpatialStudio() {
       if (count === 0) return 'FIST';
       if (count >= 4) return 'ERASE';
       if (idx && mid && rng && !pnk) return 'THREE';
-      if (idx && mid && !rng) return 'TWO';
-      if (idx && !mid && !rng) return 'DRAW';
+      if (idx && mid && !rng && !pnk) return 'TWO';
+      if (idx && !mid && !rng && !pnk) return 'DRAW';
       return 'HOVER';
     };
 
+    // 2-Frame Gesture Stabilizer: prevents accidental FIST/THREE flicker during finger transitions
+    const getStableGesture = (raw) => {
+      if (raw === st.candidateGesture) {
+        st.candidateFrames++;
+      } else {
+        st.candidateGesture = raw;
+        st.candidateFrames = 1;
+      }
+      if (st.candidateFrames >= 2) {
+        st.stableGesture = raw;
+      }
+      return st.stableGesture;
+    };
+
+    // Zero-Freeze Continuous Adaptive Filter (No dead-zone freeze on slow movement)
     const filterPoint = (rx, ry) => {
       if (st.filtX === null || st.filtY === null) {
         st.filtX = rx;
@@ -255,9 +271,8 @@ export default function SpatialStudio() {
       st.lastRawX = rx;
       st.lastRawY = ry;
 
-      if (speed < 0.9) return { x: st.filtX, y: st.filtY };
-
-      const alpha = Math.min(0.72, Math.max(0.32, speed / 34));
+      // Minimum alpha 0.42 ensures slow finger strokes never freeze or lag
+      const alpha = Math.min(0.84, Math.max(0.42, 0.42 + speed / 38));
       st.filtX += alpha * (rx - st.filtX);
       st.filtY += alpha * (ry - st.filtY);
       return { x: st.filtX, y: st.filtY };
@@ -272,7 +287,7 @@ export default function SpatialStudio() {
       dCtx.lineCap = 'round';
       dCtx.lineJoin = 'round';
 
-      dCtx.strokeStyle = hex + '45';
+      dCtx.strokeStyle = hex + '48';
       dCtx.lineWidth = 11;
       dCtx.beginPath();
       dCtx.moveTo(m1x, m1y);
@@ -280,7 +295,7 @@ export default function SpatialStudio() {
       dCtx.stroke();
 
       dCtx.strokeStyle = '#F4F4F6';
-      dCtx.lineWidth = 3.4;
+      dCtx.lineWidth = 3.5;
       dCtx.beginPath();
       dCtx.moveTo(m1x, m1y);
       dCtx.quadraticCurveTo(x1, y1, m2x, m2y);
@@ -294,7 +309,8 @@ export default function SpatialStudio() {
       const H = window.innerHeight;
 
       if (hands.length === 0) {
-        if (now - st.lastSeenMs < 320 && st.filtX !== null) {
+        // 140ms micro-buffer prevents line breaks without delaying lift-off
+        if (now - st.lastSeenMs < 140 && st.filtX !== null) {
           return;
         }
         st.isDrawing = false;
@@ -320,7 +336,8 @@ export default function SpatialStudio() {
         if (d1 < d0) primaryHand = hands[1];
       }
 
-      const primaryGesture = classifyHand(primaryHand);
+      const primaryGesture = getStableGesture(classifyHandRaw(primaryHand));
+
       if (hands.length >= 2 && primaryGesture !== 'DRAW') {
         st.isDrawing = false;
         st.prevMidDrawX = null;
@@ -358,15 +375,19 @@ export default function SpatialStudio() {
       setGestureIfChanged(primaryGesture);
       st.cursor = { x: pt.x, y: pt.y, mode: primaryGesture };
 
+      // 1.4s deliberate Fist hold required to Clear (prevents accidental clears when folding fingers)
       if (primaryGesture === 'FIST') {
         st.isDrawing = false;
         st.prevMidDrawX = null;
         if (st.fistStartMs === 0) st.fistStartMs = now;
-        st.fistCharge = Math.min(1, (now - st.fistStartMs) / 850);
-        if (st.fistCharge >= 1) {
-          handleClear();
-          st.fistStartMs = 0;
-          st.fistCharge = 0;
+        const elapsed = now - st.fistStartMs;
+        if (elapsed > 250) {
+          st.fistCharge = Math.min(1, (elapsed - 250) / 1150);
+          if (st.fistCharge >= 1) {
+            handleClear();
+            st.fistStartMs = 0;
+            st.fistCharge = 0;
+          }
         }
         return;
       } else {
@@ -374,6 +395,7 @@ export default function SpatialStudio() {
         st.fistCharge = 0;
       }
 
+      // 3 Fingers Up: Instant 3D Model Cycle
       if (primaryGesture === 'THREE') {
         st.isDrawing = false;
         st.prevMidDrawX = null;
@@ -386,25 +408,21 @@ export default function SpatialStudio() {
         st.threeLock = false;
       }
 
+      // 2 Fingers Up (Peace / Victory Sign): Instant Color Switch (No swipe required)
       if (primaryGesture === 'TWO') {
         st.isDrawing = false;
         st.prevMidDrawX = null;
         st.autoSpin = true;
-        if (st.swipeStartX === null) {
-          st.swipeStartX = pt.x;
-        } else if (now - st.lastSwipeMs > 480) {
-          const diffX = pt.x - st.swipeStartX;
-          if (Math.abs(diffX) > 75) {
-            st.lastSwipeMs = now;
-            st.swipeStartX = pt.x;
-            selectColor(diffX > 0 ? st.colorIdx + 1 : st.colorIdx - 1);
-          }
+        if (now - st.lastColorSwitchMs > 850) {
+          st.lastColorSwitchMs = now;
+          selectColor(st.colorIdx + 1);
         }
         return;
       } else {
-        st.swipeStartX = null;
+        st.lastColorSwitchMs = 0;
       }
 
+      // 1 Index Finger Up: Ultra-Smooth Laser Air Drawing
       if (primaryGesture === 'DRAW') {
         const hex = BEAM_PALETTE[st.colorIdx].hex;
         if (!st.isDrawing) {
@@ -430,11 +448,12 @@ export default function SpatialStudio() {
         return;
       }
 
+      // Open Palm (4-5 Fingers): Precision Eraser
       if (primaryGesture === 'ERASE') {
         st.isDrawing = false;
         st.prevMidDrawX = null;
         const px = (1 - primaryHand[9].x) * W;
-        const py = primaryHand[9].y * H;
+        const py = (1 - (1 - primaryHand[9].y)) * H;
         st.cursor = { x: px, y: py, mode: 'ERASE' };
 
         dCtx.save();
@@ -455,7 +474,6 @@ export default function SpatialStudio() {
       locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${file}`,
     });
 
-    // modelComplexity: 0 + 24ms decoupled cadence unlocks 60-120 FPS rendering
     hands.setOptions({
       maxNumHands: 2,
       modelComplexity: 0,
@@ -475,7 +493,7 @@ export default function SpatialStudio() {
         } catch (e) {}
         aiBusy = false;
       }
-      setTimeout(pumpAI, 24);
+      setTimeout(pumpAI, 22);
     };
     pumpAI();
 
@@ -742,7 +760,7 @@ export default function SpatialStudio() {
             QUANTUM <span style={styles.goldText}>3D</span> SPATIAL STUDIO
           </div>
           <div ref={telemetryDomRef} style={styles.subTelemetry}>
-            HIGH-SPEED OPTICAL ENGINE // PRIMARY FINGER LOCK
+            120HZ OPTICAL ENGINE // PRIMARY FINGER LOCK
           </div>
         </div>
 
