@@ -41,13 +41,13 @@ export default function SpatialStudio() {
   const [gestureState, setGestureState] = useState('READY');
   const [fpsDisplay, setFpsDisplay] = useState(120);
   const [toastMsg, setToastMsg] = useState('');
-  const [telemetry, setTelemetry] = useState('RTX HARDWARE ACCELERATION // PRIMARY FINGER LOCK');
 
   const videoRef = useRef(null);
   const bgCanvasRef = useRef(null);
   const holoCanvasRef = useRef(null);
   const drawCanvasRef = useRef(null);
   const fxCanvasRef = useRef(null);
+  const telemetryDomRef = useRef(null);
 
   const engineRef = useRef({
     colorIdx: 0,
@@ -70,6 +70,7 @@ export default function SpatialStudio() {
     lastDrawY: null,
     isDrawing: false,
     lastSeenMs: 0,
+    lastUiState: 'READY',
     swipeStartX: null,
     lastSwipeMs: 0,
     threeLock: false,
@@ -78,12 +79,13 @@ export default function SpatialStudio() {
     cursor: null,
     sparks: [],
     undoStack: [],
+    running: false,
   });
 
   const showToast = (msg) => {
     setToastMsg(msg);
     clearTimeout(window.__toastTimer);
-    window.__toastTimer = setTimeout(() => setToastMsg(''), 1100);
+    window.__toastTimer = setTimeout(() => setToastMsg(''), 1000);
   };
 
   const selectColor = (idx) => {
@@ -111,7 +113,7 @@ export default function SpatialStudio() {
     if (!canvas) return;
     const ctx = canvas.getContext('2d');
     const stack = engineRef.current.undoStack;
-    if (stack.length > 20) stack.shift();
+    if (stack.length > 16) stack.shift();
     stack.push(ctx.getImageData(0, 0, canvas.width, canvas.height));
   };
 
@@ -161,17 +163,21 @@ export default function SpatialStudio() {
 
     handleResize();
     window.addEventListener('resize', handleResize);
-    return () => window.removeEventListener('resize', handleResize);
+    return () => {
+      engineRef.current.running = false;
+      window.removeEventListener('resize', handleResize);
+    };
   }, []);
 
   const startWorkspace = async () => {
-    setBootStatus('ENGAGING RTX OPTICS...');
+    setBootStatus('ENGAGING 120HZ OPTICS...');
     try {
+      // 320x180 low-latency optical feed frees GPU/CPU to push 60-120 FPS rendering
       const stream = await navigator.mediaDevices.getUserMedia({
         video: {
           facingMode: 'user',
-          width: { ideal: 640 },
-          height: { ideal: 360 },
+          width: { ideal: 320 },
+          height: { ideal: 180 },
           frameRate: { ideal: 60 },
         },
         audio: false,
@@ -191,7 +197,27 @@ export default function SpatialStudio() {
 
   const initEnginePipelines = () => {
     const st = engineRef.current;
+    st.running = true;
     const video = videoRef.current;
+
+    // Cache 2D contexts once outside the render loop for maximum FPS
+    const bgCtx = bgCanvasRef.current.getContext('2d', { alpha: false, desynchronized: true });
+    const hCtx = holoCanvasRef.current.getContext('2d', { desynchronized: true });
+    const dCtx = drawCanvasRef.current.getContext('2d', { willReadFrequently: true });
+    const fCtx = fxCanvasRef.current.getContext('2d', { desynchronized: true });
+
+    const setGestureIfChanged = (nextState) => {
+      if (st.lastUiState !== nextState) {
+        st.lastUiState = nextState;
+        setGestureState(nextState);
+      }
+    };
+
+    const updateTelemetryDirect = (text) => {
+      if (telemetryDomRef.current) {
+        telemetryDomRef.current.textContent = text;
+      }
+    };
 
     const isExtended = (lm, tip, pip, mcp) => {
       const wrist = lm[0];
@@ -238,7 +264,6 @@ export default function SpatialStudio() {
     };
 
     const drawBezierLaser = (x0, y0, x1, y1, x2, y2, hex) => {
-      const dCtx = drawCanvasRef.current.getContext('2d');
       const m1x = (x0 + x1) / 2;
       const m1y = (y0 + y1) / 2;
       const m2x = (x1 + x2) / 2;
@@ -282,7 +307,7 @@ export default function SpatialStudio() {
         st.threeLock = false;
         st.cursor = null;
         st.autoSpin = true;
-        setGestureState('SCANNING');
+        setGestureIfChanged('SCANNING');
         return;
       }
 
@@ -300,7 +325,7 @@ export default function SpatialStudio() {
         st.isDrawing = false;
         st.prevMidDrawX = null;
         st.autoSpin = false;
-        setGestureState('DUAL 3D');
+        setGestureIfChanged('DUAL 3D');
 
         const h1x = (1 - hands[0][9].x) * W;
         const h1y = hands[0][9].y * H;
@@ -321,7 +346,7 @@ export default function SpatialStudio() {
         st.prevMidX = midX;
         st.prevMidY = midY;
         st.cursor = { x: midX, y: midY, mode: 'DUAL' };
-        setTelemetry(`3D SCALE: ${st.zoom3D.toFixed(2)}x // YAW: ${Math.round((st.rotY * 180) / Math.PI)}°`);
+        updateTelemetryDirect(`3D SCALE: ${st.zoom3D.toFixed(2)}x // YAW: ${Math.round((st.rotY * 180) / Math.PI)}°`);
         return;
       }
 
@@ -330,7 +355,7 @@ export default function SpatialStudio() {
       const ry = primaryHand[8].y * H;
       const pt = filterPoint(rx, ry);
 
-      setGestureState(primaryGesture);
+      setGestureIfChanged(primaryGesture);
       st.cursor = { x: pt.x, y: pt.y, mode: primaryGesture };
 
       if (primaryGesture === 'FIST') {
@@ -397,11 +422,11 @@ export default function SpatialStudio() {
           st.lastDrawY = pt.y;
         }
 
-        if (st.sparks.length < 35) {
+        if (st.sparks.length < 30) {
           const a = Math.random() * Math.PI * 2;
           st.sparks.push({ x: pt.x, y: pt.y, vx: Math.cos(a) * 1.6, vy: Math.sin(a) * 1.6, life: 1.0, hex });
         }
-        setTelemetry(`PRIMARY FINGER LOCKED // X:${Math.round(pt.x)} Y:${Math.round(pt.y)}`);
+        updateTelemetryDirect(`PRIMARY FINGER LOCKED // X:${Math.round(pt.x)} Y:${Math.round(pt.y)}`);
         return;
       }
 
@@ -412,7 +437,6 @@ export default function SpatialStudio() {
         const py = primaryHand[9].y * H;
         st.cursor = { x: px, y: py, mode: 'ERASE' };
 
-        const dCtx = drawCanvasRef.current.getContext('2d');
         dCtx.save();
         dCtx.globalCompositeOperation = 'destination-out';
         dCtx.beginPath();
@@ -431,17 +455,19 @@ export default function SpatialStudio() {
       locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1646424915/${file}`,
     });
 
+    // modelComplexity: 0 + 24ms decoupled cadence unlocks 60-120 FPS rendering
     hands.setOptions({
       maxNumHands: 2,
-      modelComplexity: 1,
-      minDetectionConfidence: 0.42,
-      minTrackingConfidence: 0.40,
+      modelComplexity: 0,
+      minDetectionConfidence: 0.40,
+      minTrackingConfidence: 0.38,
     });
 
     hands.onResults(onHandResults);
 
     let aiBusy = false;
     const pumpAI = async () => {
+      if (!st.running) return;
       if (!aiBusy && video.readyState >= 2) {
         aiBusy = true;
         try {
@@ -449,9 +475,9 @@ export default function SpatialStudio() {
         } catch (e) {}
         aiBusy = false;
       }
-      requestAnimationFrame(pumpAI);
+      setTimeout(pumpAI, 24);
     };
-    requestAnimationFrame(pumpAI);
+    pumpAI();
 
     const project3D = (x, y, z, W, H) => {
       const cosY = Math.cos(st.rotY);
@@ -468,7 +494,7 @@ export default function SpatialStudio() {
       return { x: W / 2 + x1 * scale, y: H / 2 + y2 * scale };
     };
 
-    const draw3DModel = (hCtx, type, hex, t, W, H) => {
+    const draw3DModel = (type, hex, t, W, H) => {
       hCtx.strokeStyle = hex;
       hCtx.lineWidth = 2;
 
@@ -534,8 +560,8 @@ export default function SpatialStudio() {
         });
       } else if (type === '3D GALAXY') {
         hCtx.fillStyle = hex;
-        for (let i = 0; i < 180; i++) {
-          const dist = (i / 180) * 170;
+        for (let i = 0; i < 160; i++) {
+          const dist = (i / 160) * 170;
           const ang = dist * 0.045 + ((i % 3) * Math.PI * 2) / 3 + t * 0.9;
           const p = project3D(Math.cos(ang) * dist, Math.sin(dist * 0.1) * 14, Math.sin(ang) * dist, W, H);
           hCtx.fillRect(p.x - 1.5, p.y - 1.5, 3, 3);
@@ -587,6 +613,8 @@ export default function SpatialStudio() {
     let lastFpsTime = performance.now();
 
     const renderLoop = (now) => {
+      if (!st.running) return;
+
       frames++;
       if (now - lastFpsTime >= 500) {
         setFpsDisplay(Math.round((frames * 1000) / (now - lastFpsTime)));
@@ -594,11 +622,8 @@ export default function SpatialStudio() {
         lastFpsTime = now;
       }
 
-      const W = window.innerWidth;
-      const H = window.innerHeight;
-      const bgCtx = bgCanvasRef.current.getContext('2d', { alpha: false, desynchronized: true });
-      const hCtx = holoCanvasRef.current.getContext('2d', { desynchronized: true });
-      const fCtx = fxCanvasRef.current.getContext('2d', { desynchronized: true });
+      const W = bgCanvasRef.current.width;
+      const H = bgCanvasRef.current.height;
 
       bgCtx.fillStyle = '#0A0B0E';
       bgCtx.fillRect(0, 0, W, H);
@@ -617,7 +642,7 @@ export default function SpatialStudio() {
 
       const currentMesh = MODELS_3D[st.modelIdx];
       if (currentMesh !== 'DRAW ONLY') {
-        draw3DModel(hCtx, currentMesh, BEAM_PALETTE[st.colorIdx].hex, now * 0.001, W, H);
+        draw3DModel(currentMesh, BEAM_PALETTE[st.colorIdx].hex, now * 0.001, W, H);
       }
 
       fCtx.clearRect(0, 0, W, H);
@@ -716,7 +741,9 @@ export default function SpatialStudio() {
           <div style={styles.brandTitle}>
             QUANTUM <span style={styles.goldText}>3D</span> SPATIAL STUDIO
           </div>
-          <div style={styles.subTelemetry}>{telemetry}</div>
+          <div ref={telemetryDomRef} style={styles.subTelemetry}>
+            HIGH-SPEED OPTICAL ENGINE // PRIMARY FINGER LOCK
+          </div>
         </div>
 
         <div style={styles.pillGroup}>
